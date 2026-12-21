@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 from baberu.errors import BaberuError
-from baberu.publish import nekocap
+from baberu.publish import nekocap, publish
 from baberu.publish.lzstring import compress_to_base64
 from conftest import run_cli
 
@@ -334,3 +334,13 @@ def test_a_token_already_on_the_clipboard_is_used_straight_away(login, monkeypat
     module.main()
 
     assert "NEKOCAP_SESSION_TOKEN=r:already12345" in env.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("reply, expected", [
+    ('Part 1 "Tokubechu, Shite"', 'Part 1 "Tokubechu, Shite"'),
+    ('"Koi, Hajimemashita."', 'Koi, Hajimemashita.'),
+    ('"Part 2" "Koi"', '"Part 2" "Koi"'),
+    ('Plain title', 'Plain title'),
+])
+def test_title_keeps_quotes_that_are_part_of_it(reply, expected):
+    assert publish._unwrap_quotes(reply) == expected

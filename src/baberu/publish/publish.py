@@ -111,7 +111,14 @@ def translate_title(job: Job, title: str, lang_from: str, lang_to: str, settings
     llm = AIToolFactory.get_llm_provider(model, effort=settings.translation.effort,
                                          max_retries=settings.translation.server_retries)
     reply = llm.prompt(f"{prompt}\n\nTitle:\n{title}")
-    return reply.strip().strip('"') or title
+    return _unwrap_quotes(reply.strip()) or title
+
+
+def _unwrap_quotes(text: str) -> str:
+    """The text without one pair of double quotes around all of it; other quotes are kept."""
+    if len(text) >= 2 and text[0] == text[-1] == '"' and '"' not in text[1:-1]:
+        return text[1:-1].strip()
+    return text
 
 
 def describe(job: Job, settings: Settings, privacy: str | None) -> str:
