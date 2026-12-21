@@ -3,11 +3,13 @@ from dataclasses import dataclass, field
 from os import environ
 from pathlib import Path
 import logging
+import subprocess
 import sys
 
 import dotenv
 import ffmpeg
 import pydantic
+import yt_dlp
 
 from baberu import pipeline
 from baberu.errors import BaberuError
@@ -16,6 +18,7 @@ from baberu.publish import publish
 from baberu.settings import Settings
 from baberu.setup import args_setup, config_setup, logging_setup
 from baberu.subtitling.types import LineRange
+from baberu.tools import ytdlp_update
 from baberu.tools.file_utils import FileKind, is_url, kind_of, supported_inputs
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -316,6 +319,28 @@ def _describe(error: Exception) -> str:
     return str(error) or type(error).__name__
 
 
+_YTDLP_UPDATED = "BABERU_YTDLP_UPDATED"
+
+
+def _update_yt_dlp() -> bool:
+    """Updates yt-dlp after a failed download. Returns True when a newer version was installed."""
+    print("baberu: download failed; updating yt-dlp...", file=sys.stderr)
+    updated = ytdlp_update.update()
+    if not updated:
+        print("baberu: yt-dlp is already up to date", file=sys.stderr)
+    return updated
+
+
+def _run_again(argv: list[str]) -> int:
+    """Runs the same command in a new process with the updated yt-dlp, returning its exit code."""
+    print("baberu: trying again with the updated yt-dlp", file=sys.stderr)
+    try:
+        return subprocess.run([sys.executable, "-m", "baberu", *argv],
+                              env={**environ, _YTDLP_UPDATED: "1"}).returncode
+    except KeyboardInterrupt:
+        return 130
+
+
 def main() -> None:
     dotenv.load_dotenv()
     _tolerate_unicode_output()
@@ -333,6 +358,11 @@ def main() -> None:
     except BaberuError as error:
         print(f"baberu: error: {error}", file=sys.stderr)
         sys.exit(1)
+    except yt_dlp.utils.DownloadError as error:
+        if environ.get(_YTDLP_UPDATED) or not _update_yt_dlp():
+            print(f"baberu: error: {_describe(error)}", file=sys.stderr)
+            sys.exit(1)
+        sys.exit(_run_again(argv))
     except Exception as error:
         if args.debug:
             raise
