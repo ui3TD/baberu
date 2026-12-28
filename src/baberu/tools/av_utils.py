@@ -1,11 +1,14 @@
+from collections.abc import Sequence
 from typing import Any, Tuple
 from pathlib import Path
 import logging
 import re
 import shutil
 import tempfile
+from urllib.parse import parse_qs, urlparse
 
 import yt_dlp
+from yt_dlp.networking.exceptions import HTTPError
 import ffmpeg
 
 from baberu.tools.file_utils import FileKind, atomic_path, kind_of
@@ -15,10 +18,16 @@ logger = logging.getLogger(__name__)
 # yt-dlp's usual naming, with the title capped at 120 bytes.
 DOWNLOAD_NAME = "%(title).120B [%(id)s].%(ext)s"
 
-def _download_options(directory: Path | None = None, max_height: int | None = None) -> dict[str, Any]:
-    """yt-dlp's options. With `max_height`, the best video at most that tall; with None, the smallest video."""
-    video_format = (f'bestaudio+bestvideo[height<={max_height}]/best[height<={max_height}]/best'
-                    if max_height else 'bestaudio+worstvideo/best')
+def _download_options(directory: Path | None = None, max_height: int | None = None,
+                      refused: Sequence[str] = ()) -> dict[str, Any]:
+    """yt-dlp's options. With `max_height`, the best video at most that tall; with None, the smallest video.
+
+    `refused` names YouTube clients whose streams are left out.
+    """
+    allowed = "".join(f'[url!*="c={client}"]' for client in refused)
+    video_format = (f'bestaudio{allowed}+bestvideo[height<={max_height}]{allowed}'
+                    f'/best[height<={max_height}]{allowed}/best{allowed}'
+                    if max_height else f'bestaudio{allowed}+worstvideo{allowed}/best{allowed}')
     options: dict[str, Any] = {
         'format': video_format,
         'outtmpl': DOWNLOAD_NAME,
@@ -37,8 +46,44 @@ def download(url: str, directory: Path, max_height: int | None = None) -> tuple[
     """Downloads audio or video from a URL into a folder, returning the file's path and its metadata.
 
     `max_height` picks the best video at most that many pixels tall; None picks the smallest video.
+    When YouTube answers 403 for a stream, the download is tried again without the streams of the client
+    it came from, until no other client is left.
     """
-    with yt_dlp.YoutubeDL(_download_options(directory, max_height)) as ydl:
+    refused: list[str] = []
+    partial_files: set[Path] = set()
+    first_error: yt_dlp.utils.DownloadError | None = None
+    while True:
+        try:
+            result = _download(url, _download_options(directory, max_height, refused), partial_files)
+        except yt_dlp.utils.DownloadError as error:
+            first_error = first_error or error
+            client = _refused_client(error)
+            if not client or client in refused:
+                raise first_error
+            refused.append(client)
+            logger.warning(f"download: YouTube refused a stream from its {client} client; trying the others")
+        else:
+            for file in partial_files:
+                file.unlink(missing_ok=True)
+            return result
+
+
+def _refused_client(error: yt_dlp.utils.DownloadError) -> str:
+    """The YouTube client of the stream that got HTTP 403, or "" for any other failure."""
+    cause = error.exc_info[1] if error.exc_info else None
+    if not isinstance(cause, HTTPError) or cause.status != 403:
+        return ""
+    return parse_qs(urlparse(cause.response.url).query).get("c", [""])[0]
+
+
+def _download(url: str, options: dict[str, Any], partial_files: set[Path]) -> tuple[Path, dict[str, Any]]:
+    """Runs yt-dlp once. Adds the .part files it writes to `partial_files`."""
+    def note_partial_file(progress: dict[str, Any]) -> None:
+        name = progress.get("tmpfilename") or ""
+        if name.endswith(".part"):
+            partial_files.add(Path(name))
+
+    with yt_dlp.YoutubeDL({**options, 'progress_hooks': [note_partial_file]}) as ydl:
         info: dict[str, Any] = ydl.extract_info(url, download=True) or {}
         if not info:
             raise RuntimeError(f"Failed to download: {url}")

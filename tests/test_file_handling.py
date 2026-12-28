@@ -1,4 +1,5 @@
 """How baberu behaves from the command line: which files it reads, writes and refuses."""
+import io
 import json
 import re
 from pathlib import Path
@@ -6,6 +7,9 @@ import shutil
 import subprocess
 
 import pytest
+import yt_dlp
+from yt_dlp.networking.common import Response
+from yt_dlp.networking.exceptions import HTTPError
 
 from baberu.job import Job, enclosing_job
 from baberu import legacy
@@ -778,6 +782,76 @@ def test_download_uses_the_real_file_path(monkeypatch, tmp_path):
     assert av_utils.download("https://x/y", tmp_path)[0] == tmp_path / "Title [abc].mkv"
     assert captured["outtmpl"] == "%(title).120B [%(id)s].%(ext)s"
     assert captured["paths"] == {"home": str(tmp_path)}
+
+
+class RefusingYDL:
+    """Stands in for yt-dlp. Fails with each of `errors` in turn, then downloads."""
+    errors: list = []
+    formats: list = []
+
+    def __init__(self, options):
+        self.options = options
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def extract_info(self, url, download):
+        self.formats.append(self.options["format"])
+        folder = Path(self.options["paths"]["home"])
+        if self.errors:
+            part = folder / f"Title [abc].f{len(self.formats)}.webm.part"
+            part.touch()
+            for hook in self.options["progress_hooks"]:
+                hook({"status": "downloading", "tmpfilename": str(part)})
+            raise self.errors.pop(0)
+        return {"requested_downloads": [{"filepath": str(folder / "Title [abc].webm")}]}
+
+
+def refusal(client: str, status: int = 403) -> yt_dlp.utils.DownloadError:
+    response = Response(io.BytesIO(), f"https://x.googlevideo.com/videoplayback?itag=251&c={client}&n=1", {}, status)
+    error = HTTPError(response)
+    return yt_dlp.utils.DownloadError(f"ERROR: unable to download video data: {error}", (HTTPError, error, None))
+
+
+@pytest.fixture
+def refusing(monkeypatch):
+    monkeypatch.setattr(av_utils.yt_dlp, "YoutubeDL", RefusingYDL)
+    monkeypatch.setattr(RefusingYDL, "formats", [])
+    return lambda *errors: monkeypatch.setattr(RefusingYDL, "errors", list(errors))
+
+
+def test_a_refused_stream_is_replaced_by_another_clients(refusing, tmp_path):
+    refusing(refusal("VISIONOS"))
+
+    path, _ = av_utils.download("https://x/y", tmp_path, 480)
+
+    first, second = RefusingYDL.formats
+    assert path.name == "Title [abc].webm" and "url" not in first
+    assert second.count('[url!*="c=VISIONOS"]') == second.count("best") == 4
+    assert not list(tmp_path.glob("*.part"))
+
+
+def test_the_first_refusal_is_reported_when_no_client_is_left(refusing, tmp_path):
+    first = refusal("VISIONOS")
+    refusing(first, yt_dlp.utils.DownloadError("ERROR: Requested format is not available"))
+
+    with pytest.raises(yt_dlp.utils.DownloadError) as caught:
+        av_utils.download("https://x/y", tmp_path)
+
+    assert caught.value is first and len(RefusingYDL.formats) == 2
+
+
+@pytest.mark.parametrize("error", [refusal("VISIONOS", 404), refusal(""), yt_dlp.utils.DownloadError("private video")])
+def test_other_download_failures_are_not_tried_again(refusing, tmp_path, error):
+    refusing(error)
+
+    with pytest.raises(yt_dlp.utils.DownloadError):
+        av_utils.download("https://x/y", tmp_path)
+
+    assert len(RefusingYDL.formats) == 1
 
 
 # --- Existing jobs ---
