@@ -70,8 +70,9 @@ def video_info(job: Job, input_file: Path) -> dict:
     return info
 
 
-def youtube_id(job: Job, input_file: Path) -> str:
-    info = video_info(job, input_file)
+def youtube_id(job: Job, input_file: Path, info: dict | None = None) -> str:
+    """The video's YouTube id, from `info` when given, or the saved details. "" for other videos."""
+    info = info or video_info(job, input_file)
     url = info.get("webpage_url") or ""
     return info.get("id", "") if ("youtube.com" in url or "youtu.be" in url or not url) else ""
 
@@ -83,9 +84,12 @@ def record(job: Job) -> dict:
         return {}
 
 
-def check(job: Job, input_file: Path, settings: Settings) -> None:
-    """Checks the video and the login before anything is spent. Reads only."""
-    if not youtube_id(job, input_file):
+def check(job: Job, input_file: Path, settings: Settings, info: dict | None = None) -> None:
+    """Checks the video and the login before anything is spent. Reads only.
+
+    `info` is the video's details from a download, used instead of the saved ones.
+    """
+    if not youtube_id(job, input_file, info):
         raise BaberuError("Publishing needs a YouTube video: run baberu on its URL, or keep yt-dlp's "
                           ".info.json beside the file.")
     client(settings).user_id()

@@ -291,6 +291,29 @@ def test_nekocap_needs_a_youtube_video(workspace, monkeypatch, capsys):
     assert "needs a YouTube video" in capsys.readouterr().err
 
 
+def test_nekocap_works_on_the_first_run_of_a_url(neko, media, workspace, monkeypatch):
+    video = workspace / f"show [{VIDEO['id']}].mp4"
+
+    def fake_download(url, directory, max_height=None):
+        (workspace / "show.mp4").rename(video)
+        return video, VIDEO
+
+    monkeypatch.setattr("baberu.tools.av_utils.download", fake_download)
+
+    run_cli(monkeypatch, VIDEO["webpage_url"], "-d", workspace, "--nekocap", "--no-keyterms",
+            "--context", workspace / "ctx.txt")
+
+    assert neko.sent("submitCaption")[0]["video"]["id"] == VIDEO["id"]
+
+
+def test_a_url_dry_run_with_nekocap_accepts_a_download_without_details(neko, media, workspace, monkeypatch, capsys):
+    (workspace / "show.mp4").rename(workspace / f"show [{VIDEO['id']}].mp4")
+
+    run_cli(monkeypatch, VIDEO["webpage_url"], "-d", workspace, "--nekocap", "--dry-run")
+
+    assert "nekocap" in capsys.readouterr().err
+
+
 def test_a_second_new_caption_waits_and_a_replacement_does_not(neko, clock, workspace, monkeypatch):
     run_cli(monkeypatch, workspace / "video.ass", "--nekocap", "--context", workspace / "ctx.txt")
     run_cli(monkeypatch, "publish", workspace / "video.en.ass")

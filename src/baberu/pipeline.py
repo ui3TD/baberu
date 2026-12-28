@@ -388,7 +388,8 @@ def _is_same_file(first: Path | None, second: Path | None) -> bool:
     return bool(first and second) and first.absolute() == second.absolute()
 
 
-def _preflight(request: RunRequest, settings: Settings, job: Job, plan: Plan) -> None:
+def _preflight(request: RunRequest, settings: Settings, job: Job, plan: Plan, info: dict) -> None:
+    """Raises an error for a run that can't work. `info` is the details of a video given by URL, or empty."""
     if not plan.stages:
         raise BaberuError(f"Nothing to do for {plan.input_file.name} with those options.")
 
@@ -406,7 +407,7 @@ def _preflight(request: RunRequest, settings: Settings, job: Job, plan: Plan) ->
     if plan.action("keyterms") == RUN:
         _listed_terms(request, settings, job)  # raises on a missing or broken file
     if request.nekocap:
-        _check_nekocap(request, settings, job, plan)
+        _check_nekocap(request, settings, job, plan, info)
     # Also checked when the stage runs.
     if plan.action("transcribe") == REUSE:
         transcript = job.path(Stage.TRANSCRIPT)
@@ -457,14 +458,14 @@ def _check_api_keys(request: RunRequest, settings: Settings, plan: Plan) -> None
         raise BaberuError(str(error)) from error
 
 
-def _check_nekocap(request: RunRequest, settings: Settings, job: Job, plan: Plan) -> None:
+def _check_nekocap(request: RunRequest, settings: Settings, job: Job, plan: Plan, info: dict) -> None:
     """Checks the login and the video before anything is spent. Reads only."""
     if not plan.action("nekocap"):
         raise BaberuError("--nekocap uploads a translation, and this run doesn't make one. "
                           "To upload an existing one, use `baberu publish`.")
     if job.line_range:
         raise BaberuError("--nekocap uploads the whole translation, so it can't be used with a separate --lines result.")
-    publish.check(job, plan.input_file, settings)
+    publish.check(job, plan.input_file, settings, info)
 
 
 def _print_plan(plan: Plan, job: Job) -> None:
@@ -1119,6 +1120,7 @@ def run(request: RunRequest, settings: Settings) -> None:
         if not input_file:
             _preview_url(request.url)
             return
+        info = {"id": av_utils.video_id(request.url), "webpage_url": request.url}
         video, audio = (None, input_file) if kind_of(input_file) is FileKind.AUDIO else (input_file, None)
     elif request.url:
         logger.info("download: fetching...")
@@ -1144,7 +1146,7 @@ def run(request: RunRequest, settings: Settings) -> None:
         job.line_range = None
 
     plan = _build_plan(request, settings, job, input_file, video, audio, in_place)
-    _preflight(request, settings, job, plan)
+    _preflight(request, settings, job, plan, info)
 
     if request.dry_run:
         _print_plan(plan, job)
