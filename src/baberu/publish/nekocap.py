@@ -22,9 +22,14 @@ from baberu.publish.lzstring import compress_to_base64
 YOUTUBE = 0  # NekoCap's VideoSource.Youtube
 PRIVACY = {"public": 0, "unlisted": 1}  # NekoCap's CaptionPrivacy
 INVALID_SESSION = 209  # Parse's error code for an unknown or expired session token
+TOO_SOON = "cannot submit another caption yet"  # in NekoCap's error within 5 minutes of the last caption
 TOKEN_HELP = ("Sign in at nekocap.com, open the browser console (F12) and run "
               "JSON.parse(localStorage['Parse/nekocap042/currentUser']).sessionToken, "
               "then put it in .env as NEKOCAP_SESSION_TOKEN.")
+
+
+class RateLimited(BaberuError):
+    """NekoCap refused a caption for coming too soon after the last one."""
 
 
 @dataclass(frozen=True)
@@ -132,4 +137,5 @@ class NekoCapClient:
 def _check(result: Any, action: str) -> None:
     if not isinstance(result, dict) or result.get("status") != "success":
         error = result.get("error") if isinstance(result, dict) else result
-        raise BaberuError(f"NekoCap rejected the {action}: {error or 'no reason given'}")
+        kind = RateLimited if TOO_SOON in str(error) else BaberuError
+        raise kind(f"NekoCap rejected the {action}: {error or 'no reason given'}")

@@ -254,6 +254,8 @@ baberu publish show.en.ass --title "Mirinya, First Time at Hidakaya"
 
 The title is translated with the translation model and the job's `context.txt`, so names are spelled as in the subtitles. It is kept for later uploads: `--title` sets it yourself, `--retitle` translates it again. Uploads are public by default (`nekocap.privacy` in the config); `--unlisted` or `--public` override that. Publishing again replaces your earlier caption for that video and language, and does nothing if the file, title and privacy haven't changed.
 
+NekoCap takes one new caption every 5 minutes. baberu waits for its turn before uploading a new caption, also when several baberu commands run at once, and tries again if NekoCap still says it is too soon. Replacing a caption goes ahead straight away. The gap is `nekocap.submit_interval_sec` in the config (310 seconds by default).
+
 `baberu URL --nekocap` (or `--nekocap-unlisted`) does a full run, or the stages you name, then publishes the same way.
 
 baberu uses your browser's NekoCap login. Run `baberu-nekocap-login`: it opens nekocap.com and puts a line on your clipboard. Sign in if needed, press F12, paste it into the Console and press Enter. Then press Enter in the terminal. It checks the login and saves it to `.env` as `NEKOCAP_SESSION_TOKEN`. When the login stops working, baberu says so; run it again. A dry run checks the login without uploading.

@@ -1,11 +1,14 @@
 """Uploading to NekoCap. A fake Parse server stands in for nekocap.com."""
 import json
+import subprocess
+import sys
+import time
 
 import httpx
 import pytest
 
 from baberu.errors import BaberuError
-from baberu.publish import nekocap, publish
+from baberu.publish import nekocap, publish, rate_limit
 from baberu.publish.lzstring import compress_to_base64
 from conftest import run_cli
 
@@ -125,10 +128,116 @@ def test_a_rejected_upload_is_an_error():
             "x", "vid1", "t", "t", "en", "ja")
 
 
+# --- spacing new captions apart ---
+
+class Clock:
+    """Stands in for time in rate_limit. Sleeping moves it forward at once."""
+    strftime, localtime = staticmethod(time.strftime), staticmethod(time.localtime)
+
+    def __init__(self):
+        self.now = 1_000_000.0
+        self.slept: list[float] = []
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+@pytest.fixture
+def clock(tmp_path, monkeypatch):
+    fake = Clock()
+    monkeypatch.setattr(rate_limit, "time", fake)
+    monkeypatch.setattr(rate_limit, "state_dir", lambda: tmp_path / "state")
+    return fake
+
+
+def test_new_captions_are_spaced_apart(clock):
+    sent = []
+    send = lambda: sent.append(clock.now) or "id"
+
+    rate_limit.submit_new(send, 310)
+    clock.now += 100
+    rate_limit.submit_new(send, 310)
+    clock.now += 400
+    rate_limit.submit_new(send, 310)
+
+    assert clock.slept == [210]
+    assert sent[1] - sent[0] == 310
+
+
+def test_a_failed_submission_does_not_start_the_interval(clock):
+    def fail():
+        raise BaberuError("no network")
+
+    with pytest.raises(BaberuError):
+        rate_limit.submit_new(fail, 310)
+
+    assert rate_limit.submit_new(lambda: "id", 310) == "id" and clock.slept == []
+
+
+def test_a_last_submission_in_the_future_waits_one_interval_at_most(clock):
+    rate_limit.submit_new(lambda: "id", 310)
+    clock.now -= 9999
+    rate_limit.submit_new(lambda: "id", 310)
+
+    assert clock.slept == [310]
+
+
+def test_a_too_soon_refusal_is_tried_again(clock):
+    """As after a caption submitted from the browser."""
+    allowed_at = clock.now + 100
+
+    def send():
+        if clock.now < allowed_at:
+            raise nekocap.RateLimited("too soon")
+        return "id"
+
+    assert rate_limit.submit_new(send, 310) == "id"
+    assert clock.slept == [30.0] * 4
+
+
+def test_too_soon_refusals_end_in_an_error(clock):
+    def send():
+        raise nekocap.RateLimited("too soon")
+
+    with pytest.raises(nekocap.RateLimited):
+        rate_limit.submit_new(send, 310)
+    assert 310 <= sum(clock.slept) < 400
+
+
+def test_nekocaps_limit_message_is_recognised():
+    message = "You cannot submit another caption yet. Please wait at least 5 minutes after a submission " \
+              "before submitting again."
+    with pytest.raises(nekocap.RateLimited, match="rejected the upload"):
+        nekocap._check({"status": "error", "error": message}, "upload")
+
+
+def test_only_one_process_submits_at_a_time(tmp_path, monkeypatch):
+    monkeypatch.setattr(rate_limit, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(rate_limit, "LOCK_POLL_SEC", 0.05)
+    holder = subprocess.Popen(
+        [sys.executable, "-c",
+         "import sys, time; from pathlib import Path; from baberu.publish import rate_limit\n"
+         "with rate_limit._turn(Path(sys.argv[1])):\n"
+         "    print('held', flush=True); time.sleep(1.5)", str(tmp_path / "nekocap.lock")],
+        stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        started = time.monotonic()
+        rate_limit.submit_new(lambda: "id", 0)
+        assert time.monotonic() - started > 1
+    finally:
+        holder.wait(timeout=10)
+        holder.stdout.close()
+
+
 # --- the --nekocap stage ---
 
 @pytest.fixture
-def neko(workspace, monkeypatch):
+def neko(workspace, monkeypatch, clock):
     fake = FakeParse()
     monkeypatch.setenv("NEKOCAP_SESSION_TOKEN", "tok")
     monkeypatch.setattr("baberu.publish.publish.client", lambda settings: client(fake))
@@ -180,6 +289,18 @@ def test_nekocap_needs_a_youtube_video(workspace, monkeypatch, capsys):
         run_cli(monkeypatch, workspace / "video.ass", "--nekocap", "--context", workspace / "ctx.txt")
 
     assert "needs a YouTube video" in capsys.readouterr().err
+
+
+def test_a_second_new_caption_waits_and_a_replacement_does_not(neko, clock, workspace, monkeypatch):
+    run_cli(monkeypatch, workspace / "video.ass", "--nekocap", "--context", workspace / "ctx.txt")
+    run_cli(monkeypatch, "publish", workspace / "video.en.ass")
+    assert clock.slept == [310]
+
+    neko.captions = [{"id": "new1", "captionerId": "me1", "languageCode": "en", "tags": []}]
+    run_cli(monkeypatch, "publish", workspace / "video.en.ass", "--title", "Another title")
+
+    assert len(neko.sent("submitCaption")) == 2 and len(neko.sent("updateCaption")) == 1
+    assert clock.slept == [310]
 
 
 def test_a_dry_run_checks_the_login(neko, workspace, monkeypatch, capsys):

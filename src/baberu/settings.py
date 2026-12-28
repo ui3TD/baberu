@@ -147,6 +147,7 @@ class NekoCapSettings(BaseModel):
     title_model: str = ""  # translates the video title, with the job's notes; empty: translation.default_model
     # NekoCap's code for the video's language, by baberu's source language. Others are sent as they are.
     video_languages: dict[str, str] = {"ja": "ja_JP"}
+    submit_interval_sec: float = Field(default=310.0, ge=0)  # between new captions; NekoCap refuses them under 300 s apart
     server_url: str = "https://meow.nekocap.com/parse"
     app_id: str = "nekocap042"
 

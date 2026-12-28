@@ -16,7 +16,7 @@ from baberu import legacy
 from baberu.errors import BaberuError
 from baberu.job import Job, Stage
 from baberu.providers.factory import AIToolFactory
-from baberu.publish import nekocap
+from baberu.publish import nekocap, rate_limit
 from baberu.settings import Settings
 from baberu.subtitling import translation_prompts
 from baberu.tools import av_utils
@@ -161,8 +161,15 @@ def upload(item: Upload, settings: Settings, dry_run: bool = False) -> str | Non
     logger.info(f"nekocap: {'replacing your caption' if existing else 'uploading'} ({item.privacy}): {title}")
     video_language = settings.nekocap.video_languages.get(item.lang_from, item.lang_from)
     content = item.subtitles.read_text(encoding="utf-8-sig")
-    caption_id = neko.upload(content, video_id, original_title, title, item.lang_to, video_language,
-                             item.privacy, existing)
+
+    def send() -> str:
+        """Uploads, replacing the user's caption if one is on the site by now."""
+        current = existing or neko.find_own_caption(video_id, item.lang_to)
+        return neko.upload(content, video_id, original_title, title, item.lang_to, video_language,
+                           item.privacy, current)
+
+    submit = rate_limit.retry_when_limited if existing else rate_limit.submit_new
+    caption_id = submit(send, settings.nekocap.submit_interval_sec)
     atomic_write_text(item.job.nekocap_record_path, json.dumps({
         "captionId": caption_id, "videoId": video_id, "language": item.lang_to,
         "privacy": item.privacy, "title": title, "hash": digest,

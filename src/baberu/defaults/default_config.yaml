@@ -113,6 +113,7 @@ nekocap:
   privacy: "public"      # or "unlisted"; --nekocap-unlisted overrides it for one run
   title_model: ""        # translates the video title, with the job's notes; empty: translation.default_model
   video_languages: {ja: ja_JP}   # NekoCap's code for the video's language, by source language
+  submit_interval_sec: 310   # between new captions; NekoCap refuses them under 300 s apart
 
 # Names and jargon sent to the transcription service (ElevenLabs Scribe).
 # Scribe charges 20% more when keyterms are sent.
