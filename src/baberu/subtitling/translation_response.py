@@ -15,14 +15,15 @@ _THINKING = re.compile(r"<think(?:ing)?>.*?</think(?:ing)?>", re.DOTALL | re.IGN
 _ENTRY = re.compile(r"^\s*(\d+)\s*[.):](?:\s+|$)(.*)$")
 
 
-def parse_response(text: str, expected: int) -> list[str | None]:
-    """Places each numbered entry of a response at its number.
+def parse_response(text: str, expected: int, first: int = 1) -> list[str | None]:
+    """Places each numbered entry of a response at its number. The entries asked for start at `first`.
 
     Code fences, thinking blocks and blank lines are dropped. A number that is
     missing is None, and a repeated number keeps its first entry. Unnumbered
     text before the first entry is a preamble and is dropped; unnumbered text
     after an entry is a second line of it. A response with no numbers at all is
-    read by position, but only if it has exactly `expected` lines.
+    read by position, but only if it has exactly `expected` lines. A response that
+    numbers its entries from 1 when `first` is higher counts as all missing.
     """
     lines = [line for line in _THINKING.sub("", text).splitlines()
              if line.strip() and not line.strip().startswith("```")]
@@ -33,10 +34,12 @@ def parse_response(text: str, expected: int) -> list[str | None]:
     for line in lines:
         match = _ENTRY.match(line)
         if match:
+            index = int(match.group(1)) - first
+            if not numbered and first > 1 and index == 1 - first:
+                return [None] * expected
             numbered = True
-            number = int(match.group(1))
-            if 1 <= number <= expected and entries[number - 1] is None:
-                current = number - 1
+            if 0 <= index < expected and entries[index] is None:
+                current = index
                 entries[current] = match.group(2)
             else:
                 current = None  # Out of range or repeated: ignore it and anything that follows it.

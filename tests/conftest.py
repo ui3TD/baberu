@@ -63,15 +63,23 @@ class FakeLLM:
     supports_grounding = True
 
     def __init__(self, responder: Callable[[str], "str | Completion | Exception"], model: str = "fake-model",
-                 images: bool = False):
+                 images: bool = False, conversations: bool = False, context: int | None = None):
         self.responder = responder
         self.model = model
         self.images = images
+        self.conversations = conversations
+        self.context = context
         self.calls: list = []
         self.kwargs: list[dict] = []
 
     def takes_images(self) -> bool:
         return self.images
+
+    def takes_conversation(self) -> bool:
+        return self.conversations
+
+    def context_tokens(self) -> int | None:
+        return self.context
 
     def complete(self, user_prompt: str, system_prompt: str | None = None, **kwargs) -> Completion:
         self.calls.append(user_prompt)

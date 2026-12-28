@@ -48,6 +48,14 @@ def test_numbers_out_of_range_are_ignored():
     assert parse_response("1. a\n2. b\n3. extra", 2) == ["a", "b"]
 
 
+def test_entries_can_start_at_a_later_number():
+    assert parse_response("51. a\n52. b\n99. out", 3, 51) == ["a", "b", None]
+
+
+def test_numbering_restarted_from_one_counts_as_missing():
+    assert parse_response("1. a\n2. b\n3. c", 3, 2) == [None, None, None]
+
+
 def test_entries_are_stripped_of_spaces_and_the_continue_flag():
     assert parse_response(f"1.   a{constants.CONTINUE_FLAG}  \n2. b", 2) == ["a", "b"]
 

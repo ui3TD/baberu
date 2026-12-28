@@ -100,6 +100,7 @@ class TranslationSettings(BaseModel):
     translate_retries: int = Field(default=3, ge=1)
     server_retries: int = 20
     max_cont_lines: int = 5
+    full_history: bool = True  # translates as one cached conversation, with Claude models on OpenRouter
     confirm_auto_context: bool = True
 
 

@@ -49,18 +49,61 @@ def targeted_retry_prompt(previous_translations: list[str],
 
     The whole batch and the translations already accepted are included.
     """
-    source_name, target_name = _get_lang_name(lang_from), _get_lang_name(lang_to)
-    accepted_text = "\n".join(f"{i + 1}. {accepted[i]}" for i in sorted(accepted)) or "(none)"
-    reasons = "; ".join(f"entry {i + 1} was {reason}" for i, reason in sorted(needed.items()))
-    wanted = sorted(needed)
     return (f"{_preamble(previous_translations, context_prompt, context_lines)}"
-            f"These are {len(current_batch)} {source_name} subtitle entries:\n\n"
-            f"{_entries(current_batch)}\n\n"
-            f"Their {target_name} translations so far:\n\n{accepted_text}\n\n"
+            f"These are {len(current_batch)} {_get_lang_name(lang_from)} subtitle entries:\n\n"
+            f"{_entries(current_batch)}"
+            f"{still_needed(current_batch, accepted, needed, lang_to)}")
+
+
+def still_needed(current_batch: list[SSAEvent],
+                 accepted: dict[int, str],
+                 needed: dict[int, str],
+                 lang_to: str,
+                 first: int = 1) -> str:
+    """Follows a batch's entries, asking for only the ones that came back wrong.
+
+    Keys are indexes in the batch, whose first entry is numbered `first`.
+    """
+    target_name = _get_lang_name(lang_to)
+    accepted_text = "\n".join(f"{i + first}. {accepted[i]}" for i in sorted(accepted)) or "(none)"
+    reasons = "; ".join(f"entry {i + first} was {reason}" for i, reason in sorted(needed.items()))
+    wanted = sorted(needed)
+    return (f"\n\nTheir {target_name} translations so far:\n\n{accepted_text}\n\n"
             f"Some entries are still needed ({reasons}). Translate each of them to {target_name} "
             f"so it fits the entries around it. Return one line per entry and nothing else. "
             f"{RETRY_MARKER}"
-            f"{_entries([current_batch[i] for i in wanted], [i + 1 for i in wanted])}")
+            f"{_entries([current_batch[i] for i in wanted], [i + first for i in wanted])}")
+
+
+def conversation_opening(context_prompt: str, events: list[SSAEvent]) -> str:
+    """Starts a translation done as one conversation: the notes, then every source entry, numbered from 1."""
+    return (f"{context_section(context_prompt)}"
+            f"This is the whole transcript, for reference:\n\n{_entries(events)}\n\n"
+            f"It is translated in parts. In each request, translate only the entries it asks for, and keep names, "
+            f"terms and tone consistent with your earlier translations.\n\n")
+
+
+def conversation_request(previous_translations: list[str],
+                         current_batch: list[SSAEvent],
+                         first: int,
+                         lang_from: str,
+                         lang_to: str,
+                         context_lines: int) -> str:
+    """Asks for the next batch in a conversation. Its first entry is numbered `first`.
+
+    `previous_translations` are earlier lines of this translation that the conversation doesn't hold.
+    """
+    numbers = list(range(first, first + len(current_batch)))
+    return (f"{_recent(previous_translations, context_lines)}"
+            f"Translate the following {len(current_batch)} {_get_lang_name(lang_from)} subtitle entries, "
+            f"{numbers[0]} to {numbers[-1]}, to {_get_lang_name(lang_to)}. Keep each entry's number. "
+            f"Maintain exact entry count and order:\n\n"
+            f"{_entries(current_batch, numbers)}")
+
+
+def conversation_reply(translations: dict[int, str]) -> str:
+    """Accepted translations by entry number, as the model's reply in a conversation."""
+    return "\n".join(f"{number}. {line}" for number, line in sorted(translations.items()))
 
 
 def with_frames(prompt: str, frames: list, events: list[SSAEvent], numbers: list[int] | None = None) -> Prompt:
@@ -107,12 +150,16 @@ def context_section(context_prompt: str) -> str:
 
 
 def _preamble(previous_translations: list[str], context_prompt: str, context_lines: int) -> str:
-    section = context_section(context_prompt)
+    return context_section(context_prompt) + _recent(previous_translations, context_lines)
+
+
+def _recent(previous_translations: list[str], context_lines: int) -> str:
+    """The last translated entries, or nothing when there are none."""
     recent = previous_translations[-context_lines:] if context_lines > 0 else []
-    if recent:
-        section += (f"For continuity, here are the last {len(recent)} translated entries:\n"
-                    + "\n".join(recent) + "\n\n\nContinue directly from the last entry. ")
-    return section
+    if not recent:
+        return ""
+    return (f"For continuity, here are the last {len(recent)} translated entries:\n"
+            + "\n".join(recent) + "\n\n\nContinue directly from the last entry. ")
 
 
 def _entries(events: list[SSAEvent], numbers: list[int] | None = None) -> str:

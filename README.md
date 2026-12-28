@@ -100,6 +100,8 @@ Keep the `.baberu` folder if you might change anything later, since it holds the
 
 **Review as you go.** baberu pauses after writing `keyterms.txt` (before transcribing) and `context.txt` (before translating) so you can edit them. You can also stop at any stage (`-s`, `-c`, `-f`), edit what's in the work folder, and run again: finished work is reused.
 
+**Long videos.** With a Claude model on OpenRouter, the translation is one cached conversation: each batch sees the whole transcript and everything translated so far in that run. Other models see the last 100 translated lines. A resumed run starts from the last 100 lines and builds up again. Set `translation.full_history: false` to use the last 100 lines with every model.
+
 **Correct the result.** Two ways:
 - Edit `show.en.ass` by hand. baberu keeps your edits, and a later run that has nothing new for the file leaves it alone. A run that would change the file stops first; use `--overwrite` to replace it.
 - Translate some lines again: `baberu show.mp4 -t --lines 67-68`. Only those lines change, inside the job's translation, and the result is rebuilt. The line numbers are the result's.

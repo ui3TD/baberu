@@ -1,11 +1,11 @@
 import json
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 import logging
 
-from baberu.providers.llm.base import COMPLETE, TRUNCATED, LLMProvider
+from baberu.providers.llm.base import COMPLETE, TRUNCATED, Conversation, LLMProvider
 from pysubs2 import SSAEvent, SSAFile
 
 from baberu import constants
@@ -21,6 +21,10 @@ logger = logging.getLogger(__name__)
 ESTIMATED_SECONDS_PER_BATCH: float = 81
 PLACEHOLDER = "[Translation missing]"
 REPORT_VERSION = 1
+# A high estimate of a whole conversation's tokens, per character of its opening, and the room
+# left for one batch's frames, thinking and reply.
+CONVERSATION_TOKENS_PER_CHAR = 3
+CONVERSATION_RESERVE_TOKENS = 80_000
 
 
 @dataclass
@@ -35,6 +39,12 @@ class _Batch:
     attempts: list[dict] = field(default_factory=list)
     # Events whose translation came back the same as the source twice. They no longer count as problems.
     confirmed: set[int] = field(default_factory=set)
+    # What the main model has seen so far, when the translation is one conversation. Other models get whole prompts.
+    conversation: Conversation | None = None
+    first: int = 1  # the file's line number of the batch's first event
+
+    def conversation_with(self, llm: LLMProvider) -> Conversation | None:
+        return self.conversation if llm is self.llms[0] else None
 
     @property
     def same_language(self) -> bool:
@@ -53,6 +63,10 @@ def translate(sub_file: SSAFile,
               report_file: Path | None = None,
               frames: FrameSource | None = None) -> tuple[list[str], dict]:
     """Translates a subtitle file, saving progress after every batch.
+
+    With a model that continues conversations, each batch is a turn in one: the
+    model sees the whole transcript and every batch translated in this run.
+    Otherwise each batch is a prompt of its own, with the last translated lines.
 
     Args:
         sub_file: The source subtitles.
@@ -93,6 +107,7 @@ def translate(sub_file: SSAFile,
         return translated_lines, report
 
     llms: list[LLMProvider] = [llm] + ([fallback_llm] if fallback_llm else [])
+    conversation = _open_conversation(sub_file.events, context_prompt, llm, options)
     ending_item = line_range.end + 1 if line_range else total_items
     start_time: float = time.perf_counter()
     i: int = starting_index
@@ -109,7 +124,7 @@ def translate(sub_file: SSAFile,
                 continues_added += 1
 
             batch_size: int = batch_end - i
-            lookahead: int = min(options.discard_lines, ending_item - batch_end)
+            lookahead: int = 0 if conversation else min(options.discard_lines, ending_item - batch_end)
             current_batch = sub_file.events[i:(batch_end + lookahead)]
 
             processed_batches += 1
@@ -120,9 +135,11 @@ def translate(sub_file: SSAFile,
 
             # Only this run's translations are context; source lines before a --lines range are not.
             previous = translated_lines[range_start:]
-            batch = _Batch(context_prompt, llms, lang_from, lang_to, options, frames)
+            batch = _Batch(context_prompt, llms, lang_from, lang_to, options, frames,
+                           conversation=conversation, first=i + 1)
             results = _translate_batch(batch, current_batch, batch_size, previous, llms)
             new_lines, unresolved = _finish(results, current_batch, batch_size, i, batch)
+            conversation = _extend(batch, current_batch, previous, new_lines)
 
             translated_lines.extend(new_lines)
             report["batches"].append({
@@ -146,6 +163,41 @@ def translate(sub_file: SSAFile,
         write_lines(translated_lines + ending_translated_lines, output_file)
 
     return translated_lines, report
+
+
+def _open_conversation(events: list[SSAEvent], context_prompt: str, llm: LLMProvider,
+                       options: TranslationSettings) -> Conversation | None:
+    """Starts a conversation holding the notes and the transcript.
+
+    None when the setting is off, the model doesn't take conversations, or the
+    whole translation might not fit in its context.
+    """
+    if not options.full_history or not llm.takes_conversation():
+        return None
+    opening = translation_prompts.conversation_opening(context_prompt, events)
+    limit = llm.context_tokens()
+    if limit and len(opening) * CONVERSATION_TOKENS_PER_CHAR + CONVERSATION_RESERVE_TOKENS > limit:
+        logger.info(f"translate: the transcript is too long for {llm.model} to hold with its whole translation; "
+                    f"each batch gets the last {options.context_lines} lines instead.")
+        return None
+    return Conversation(opening)
+
+
+def _extend(batch: _Batch, events: list[SSAEvent], previous: list[str], lines: list[str]) -> Conversation | None:
+    """The batch's conversation with its request and accepted lines added. Unchanged when no line was accepted."""
+    if batch.conversation is None:
+        return None
+    accepted = {batch.first + i: line for i, line in enumerate(lines) if line and line != PLACEHOLDER}
+    if not accepted:
+        return batch.conversation
+    return batch.conversation.then(_request(batch, events, previous), translation_prompts.conversation_reply(accepted))
+
+
+def _request(batch: _Batch, events: list[SSAEvent], previous: list[str]) -> str:
+    """Asks for these events in the batch's conversation. The first request also carries the lines before it."""
+    earlier = [] if batch.conversation.exchanges else previous
+    return translation_prompts.conversation_request(earlier, events, batch.first, batch.lang_from, batch.lang_to,
+                                                    batch.options.context_lines)
 
 
 def unresolved_lines(report: dict) -> dict[int, str]:
@@ -176,24 +228,32 @@ def _translate_batch(batch: _Batch,
 
     for index, llm in enumerate(llms):
         is_last = index == len(llms) - 1
+        conversation = batch.conversation_with(llm)
+        first = batch.first if conversation else 1
         for _ in range(batch.options.translate_retries):
             needed = _problems(batch, results, events, kept)
             if not needed:
                 return results[:kept]
 
             targeted = len(needed) < kept
-            text = _prompt(batch, events, results, needed, previous) if targeted else \
-                translation_prompts.translate_prompt(previous, batch.context_prompt, events, batch.lang_from,
-                                                     batch.lang_to, batch.options.context_lines)
+            if conversation:
+                cached = _request(batch, events, previous)
+                text = cached + (_still_needed(batch, events, results, needed) if targeted else "")
+                request = {"cache_prefix": cached, "conversation": conversation}
+            else:
+                text = _prompt(batch, events, results, needed, previous) if targeted else \
+                    translation_prompts.translate_prompt(previous, batch.context_prompt, events, batch.lang_from,
+                                                         batch.lang_to, batch.options.context_lines)
+                request = {"cache_prefix": translation_prompts.context_section(batch.context_prompt)}
             shown = _frames(batch, llm, [events[i] for i in sorted(needed)] if targeted else events[:kept])
-            prompt = translation_prompts.with_frames(text, shown, events)
+            prompt = translation_prompts.with_frames(text, shown, events, list(range(first, first + len(events))))
             attempt = {"model": llm.model, "asked": len(needed) if targeted else len(events)}
             if shown:
                 attempt["frames"] = len(shown)
             batch.attempts.append(attempt)
 
             try:
-                completion = llm.complete(prompt, cache_prefix=translation_prompts.context_section(batch.context_prompt))
+                completion = llm.complete(prompt, **request)
             except Exception as error:
                 attempt["status"] = f"error: {type(error).__name__}"
                 if is_last:
@@ -208,7 +268,7 @@ def _translate_batch(batch: _Batch,
                 logger.warning(f"Moving on from {llm.model} after a {completion.status} response.")
                 break
 
-            parsed = translation_response.parse_response(completion.text, len(events))
+            parsed = translation_response.parse_response(completion.text, len(events), first)
             for i, line in enumerate(parsed):
                 if line is None or not (i in needed or (not targeted and i >= kept)):
                     continue
@@ -239,10 +299,17 @@ def _prompt(batch: _Batch,
             results: list[str | None],
             needed: dict[int, str],
             previous: list[str]) -> str:
-    accepted = {i: line for i, line in enumerate(results) if line is not None and i not in needed}
     return translation_prompts.targeted_retry_prompt(
-        previous, batch.context_prompt, events, accepted, needed,
+        previous, batch.context_prompt, events, _accepted(results, needed), needed,
         batch.lang_from, batch.lang_to, batch.options.context_lines)
+
+
+def _still_needed(batch: _Batch, events: list[SSAEvent], results: list[str | None], needed: dict[int, str]) -> str:
+    return translation_prompts.still_needed(events, _accepted(results, needed), needed, batch.lang_to, batch.first)
+
+
+def _accepted(results: list[str | None], needed: dict[int, str]) -> dict[int, str]:
+    return {i: line for i, line in enumerate(results) if line is not None and i not in needed}
 
 
 def _split(batch: _Batch,
@@ -265,7 +332,9 @@ def _split(batch: _Batch,
     logger.warning(f"Response was truncated. Splitting {kept} lines into {half} and {kept - half}.")
     first = _translate_batch(batch, events[:half], half, previous, llms, results[:half])
     done = previous + [line or "" for line in first]
-    second = _translate_batch(batch, events[half:], kept - half, done, llms, results[half:kept])
+    rest = replace(batch, first=batch.first + half,
+                   conversation=_extend(batch, events[:half], previous, [line or "" for line in first]))
+    second = _translate_batch(rest, events[half:], kept - half, done, llms, results[half:kept])
     return first + second
 
 

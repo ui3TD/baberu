@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import base64
 import logging
 import time
@@ -90,13 +90,32 @@ def split_prefix(prompt: Prompt, prefix: str) -> list[str | Image]:
 
 
 @dataclass(frozen=True)
+class Exchange:
+    """An earlier request in a conversation, and the reply to it."""
+    request: str
+    reply: str
+
+
+@dataclass(frozen=True)
+class Conversation:
+    """What comes before a prompt: an opening text, then the earlier exchanges in order."""
+    opening: str
+    exchanges: tuple[Exchange, ...] = ()
+
+    def then(self, request: str, reply: str) -> "Conversation":
+        """A copy with one more exchange at the end."""
+        return replace(self, exchanges=(*self.exchanges, Exchange(request, reply)))
+
+
+@dataclass(frozen=True)
 class Usage:
     """What one request used. `cost` is in US dollars, or None if the provider didn't say."""
     model: str
     input_tokens: int = 0
     output_tokens: int = 0
     reasoning_tokens: int = 0
-    cached_tokens: int = 0
+    cached_tokens: int = 0       # read from the cache
+    cache_write_tokens: int = 0  # written to the cache
     cost: float | None = None
 
 
@@ -109,7 +128,9 @@ def record_usage(usage: Usage) -> None:
     ledger.append(usage)
     cost = f", ${usage.cost:.6f}" if usage.cost is not None else ""
     thinking = f" ({usage.reasoning_tokens:,} thinking)" if usage.reasoning_tokens else ""
-    cached = f" ({usage.cached_tokens:,} cached)" if usage.cached_tokens else ""
+    counts = [f"{count:,} {name}" for count, name in ((usage.cached_tokens, "cached"),
+                                                      (usage.cache_write_tokens, "written to cache")) if count]
+    cached = f" ({', '.join(counts)})" if counts else ""
     _usage_logger.info(f"{usage.model}: {usage.input_tokens:,} in{cached}, {usage.output_tokens:,} out{thinking}{cost}")
 
 
@@ -146,6 +167,7 @@ def responses_usage(model: str, response) -> Usage | None:
         output_tokens=data.get("output_tokens") or data.get("completion_tokens") or 0,
         reasoning_tokens=output_details.get("reasoning_tokens") or 0,
         cached_tokens=input_details.get("cached_tokens") or 0,
+        cache_write_tokens=input_details.get("cache_write_tokens") or 0,
         cost=float(cost) if cost is not None else None,
     )
 
@@ -196,6 +218,14 @@ class LLMProvider(ABC):
         """Whether this model can be sent pictures."""
         return self.supports_images
 
+    def takes_conversation(self) -> bool:
+        """Whether `complete` can be given a conversation to continue, with its start cached."""
+        return False
+
+    def context_tokens(self) -> int | None:
+        """The most tokens the model can hold in one request, or None if unknown."""
+        return None
+
     def prompt(self,
                user_prompt: Prompt,
                system_prompt: str | None = None,
@@ -213,7 +243,8 @@ class LLMProvider(ABC):
                  *,
                  grounding: bool = False,
                  prefill: str = "",
-                 cache_prefix: str = "") -> Completion:
+                 cache_prefix: str = "",
+                 conversation: Conversation | None = None) -> Completion:
         """Sends a prompt to the LLM and returns the response, with how it ended.
 
         Args:
@@ -224,6 +255,7 @@ class LLMProvider(ABC):
             prefill: Text to start the response with. Raises ValueError if unsupported.
             cache_prefix: The start of user_prompt's first text that repeats across requests.
                 Providers that can cache it (with the system prompt) do; the rest ignore it.
+            conversation: What comes before user_prompt. Raises ValueError if unsupported.
         """
         if grounding and not self.supports_grounding:
             raise ValueError(f"{self.model} does not support grounding through {type(self).__name__}.")
@@ -231,9 +263,13 @@ class LLMProvider(ABC):
             raise ValueError(f"{self.model} does not support prefill through {type(self).__name__}.")
         if has_images(user_prompt) and not self.takes_images():
             raise ValueError(f"{self.model} does not take images through {type(self).__name__}.")
+        if conversation and not self.takes_conversation():
+            raise ValueError(f"{self.model} does not continue conversations through {type(self).__name__}.")
 
         system = self.system_prompt if system_prompt is None else system_prompt
-        self.logger.debug(f"{self.model} prompt:\nSYSTEM: {system}\nUSER: {prompt_text(user_prompt)}")
+        earlier = f"\n[conversation: {len(conversation.opening):,} characters, then " \
+                  f"{len(conversation.exchanges)} earlier exchanges]" if conversation else ""
+        self.logger.debug(f"{self.model} prompt:\nSYSTEM: {system}{earlier}\nUSER: {prompt_text(user_prompt)}")
         first = prompt_parts(user_prompt)[0] if prompt_parts(user_prompt) else ""
 
         attempt = 0
@@ -241,6 +277,8 @@ class LLMProvider(ABC):
             try:
                 extra = {"cache_prefix": cache_prefix} if cache_prefix and self.supports_caching \
                     and isinstance(first, str) and first.startswith(cache_prefix) else {}
+                if conversation:
+                    extra["conversation"] = conversation
                 response = self._complete(user_prompt, system, grounding, prefill, **extra)
                 self.logger.debug(f"{self.model} response ({response.status}):\n{response.text}")
                 if response.status != COMPLETE:

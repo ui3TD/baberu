@@ -94,6 +94,7 @@ translation:
   translate_retries: 3
   server_retries: 20
   max_cont_lines: 5
+  full_history: true     # Claude on OpenRouter: every batch sees the whole transcript and all earlier translations
   confirm_auto_context: true
 
 # Video frames sent with each translation batch to models that take images.
