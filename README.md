@@ -151,6 +151,8 @@ baberu never overwrites its input. It won't replace a file it didn't write, incl
 
 A second run reuses earlier work and says so, `fix` and `pad` included when their input and settings haven't changed. Naming a file means starting from it. A URL whose download is already in the folder is planned from that download, so `--dry-run` shows the whole plan.
 
+If YouTube refuses a download (403, or "Sign in to confirm you're not a bot"), baberu tries again with the YouTube login in Firefox. Be signed in to YouTube there. YouTube can restrict accounts used for downloading, so a spare account is safer.
+
 If paid work no longer matches, because the subtitles or model changed, baberu stops before spending anything (a dry run reports it too) and tells you to redo it:
 
 ```bash

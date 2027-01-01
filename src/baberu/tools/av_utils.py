@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Tuple
 from pathlib import Path
 import logging
@@ -18,11 +18,14 @@ logger = logging.getLogger(__name__)
 # yt-dlp's usual naming, with the title capped at 120 bytes.
 DOWNLOAD_NAME = "%(title).120B [%(id)s].%(ext)s"
 
+# The browser whose YouTube login is used after a refusal.
+LOGIN_BROWSER = "firefox"
+
 def _download_options(directory: Path | None = None, max_height: int | None = None,
-                      refused: Sequence[str] = ()) -> dict[str, Any]:
+                      refused: Sequence[str] = (), browser: str | None = None) -> dict[str, Any]:
     """yt-dlp's options. With `max_height`, the best video at most that tall; with None, the smallest video.
 
-    `refused` names YouTube clients whose streams are left out.
+    `refused` names YouTube clients whose streams are left out. `browser` names a browser to read cookies from.
     """
     allowed = "".join(f'[url!*="c={client}"]' for client in refused)
     video_format = (f'bestaudio{allowed}+bestvideo[height<={max_height}]{allowed}'
@@ -39,7 +42,33 @@ def _download_options(directory: Path | None = None, max_height: int | None = No
     }
     if directory:
         options['paths'] = {'home': str(directory)}
+    if browser:
+        options['cookiesfrombrowser'] = (browser,)
     return options
+
+
+def _is_refusal(error: yt_dlp.utils.DownloadError) -> bool:
+    """Whether YouTube asked for a sign-in to confirm something, or answered 403 for a stream."""
+    return "sign in to confirm" in str(error).lower() or bool(_refused_client(error))
+
+
+def _with_login_after_refusal[T](attempt: Callable[[str | None], T]) -> T:
+    """Runs `attempt(None)`, then `attempt(LOGIN_BROWSER)` if YouTube refused the first.
+
+    Raises the first refusal when the second attempt fails too.
+    """
+    try:
+        return attempt(None)
+    except yt_dlp.utils.DownloadError as error:
+        if not _is_refusal(error):
+            raise
+        refusal = error
+    logger.warning(f"download: YouTube refused; trying again with the login in {LOGIN_BROWSER.capitalize()}")
+    try:
+        return attempt(LOGIN_BROWSER)
+    except yt_dlp.utils.YoutubeDLError as error:
+        logger.warning(f"download: that failed too: {error}")
+        raise refusal
 
 
 def download(url: str, directory: Path, max_height: int | None = None) -> tuple[Path, dict[str, Any]]:
@@ -47,14 +76,21 @@ def download(url: str, directory: Path, max_height: int | None = None) -> tuple[
 
     `max_height` picks the best video at most that many pixels tall; None picks the smallest video.
     When YouTube answers 403 for a stream, the download is tried again without the streams of the client
-    it came from, until no other client is left.
+    it came from, until no other client is left. When YouTube still refuses, or asks for a sign-in, all of
+    that is done again with the cookies of LOGIN_BROWSER.
     """
+    return _with_login_after_refusal(lambda browser: _download_from_any_client(url, directory, max_height, browser))
+
+
+def _download_from_any_client(url: str, directory: Path, max_height: int | None,
+                              browser: str | None) -> tuple[Path, dict[str, Any]]:
+    """Downloads a URL, leaving out each YouTube client that answers 403. Raises the first error."""
     refused: list[str] = []
     partial_files: set[Path] = set()
     first_error: yt_dlp.utils.DownloadError | None = None
     while True:
         try:
-            result = _download(url, _download_options(directory, max_height, refused), partial_files)
+            result = _download(url, _download_options(directory, max_height, refused, browser), partial_files)
         except yt_dlp.utils.DownloadError as error:
             first_error = first_error or error
             client = _refused_client(error)
@@ -93,9 +129,12 @@ def _download(url: str, options: dict[str, Any], partial_files: set[Path]) -> tu
 
 
 def probe_url(url: str) -> dict[str, Any]:
-    """Reads a URL's title and duration without downloading it."""
-    with yt_dlp.YoutubeDL(_download_options()) as ydl:
-        return ydl.extract_info(url, download=False) or {}
+    """Reads a URL's title and duration without downloading it. After a refusal, uses LOGIN_BROWSER's cookies."""
+    def probe(browser: str | None) -> dict[str, Any]:
+        with yt_dlp.YoutubeDL(_download_options(browser=browser)) as ydl:
+            return ydl.extract_info(url, download=False) or {}
+
+    return _with_login_after_refusal(probe)
 
 
 _YOUTUBE_ID = re.compile(r"(?:[?&]v=|youtu\.be/|/shorts/|/live/|/embed/)([A-Za-z0-9_-]{11})")

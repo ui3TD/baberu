@@ -788,6 +788,7 @@ class RefusingYDL:
     """Stands in for yt-dlp. Fails with each of `errors` in turn, then downloads."""
     errors: list = []
     formats: list = []
+    browsers: list = []
 
     def __init__(self, options):
         self.options = options
@@ -800,6 +801,11 @@ class RefusingYDL:
 
     def extract_info(self, url, download):
         self.formats.append(self.options["format"])
+        self.browsers.append(self.options.get("cookiesfrombrowser"))
+        if not download:
+            if self.errors:
+                raise self.errors.pop(0)
+            return {"title": "Title"}
         folder = Path(self.options["paths"]["home"])
         if self.errors:
             part = folder / f"Title [abc].f{len(self.formats)}.webm.part"
@@ -820,6 +826,7 @@ def refusal(client: str, status: int = 403) -> yt_dlp.utils.DownloadError:
 def refusing(monkeypatch):
     monkeypatch.setattr(av_utils.yt_dlp, "YoutubeDL", RefusingYDL)
     monkeypatch.setattr(RefusingYDL, "formats", [])
+    monkeypatch.setattr(RefusingYDL, "browsers", [])
     return lambda *errors: monkeypatch.setattr(RefusingYDL, "errors", list(errors))
 
 
@@ -831,17 +838,52 @@ def test_a_refused_stream_is_replaced_by_another_clients(refusing, tmp_path):
     first, second = RefusingYDL.formats
     assert path.name == "Title [abc].webm" and "url" not in first
     assert second.count('[url!*="c=VISIONOS"]') == second.count("best") == 4
+    assert RefusingYDL.browsers == [None, None]
     assert not list(tmp_path.glob("*.part"))
 
 
-def test_the_first_refusal_is_reported_when_no_client_is_left(refusing, tmp_path):
-    first = refusal("VISIONOS")
-    refusing(first, yt_dlp.utils.DownloadError("ERROR: Requested format is not available"))
+def no_format_left() -> yt_dlp.utils.DownloadError:
+    return yt_dlp.utils.DownloadError("ERROR: Requested format is not available")
+
+
+def bot_check() -> yt_dlp.utils.DownloadError:
+    return yt_dlp.utils.DownloadError("ERROR: [youtube] abc: Sign in to confirm you’re not a bot.")
+
+
+def test_the_firefox_login_is_used_when_no_client_is_left(refusing, tmp_path):
+    refusing(refusal("VISIONOS"), no_format_left())
+
+    path, _ = av_utils.download("https://x/y", tmp_path)
+
+    assert path.name == "Title [abc].webm"
+    assert RefusingYDL.browsers == [None, None, ("firefox",)]
+    assert "url" not in RefusingYDL.formats[-1]
+
+
+def test_the_firefox_login_is_used_after_a_bot_check(refusing, tmp_path):
+    refusing(bot_check())
+
+    av_utils.download("https://x/y", tmp_path)
+
+    assert RefusingYDL.browsers == [None, ("firefox",)]
+
+
+def test_a_probe_uses_the_firefox_login_after_a_bot_check(refusing):
+    refusing(bot_check())
+
+    assert av_utils.probe_url("https://x/y") == {"title": "Title"}
+    assert RefusingYDL.browsers == [None, ("firefox",)]
+
+
+@pytest.mark.parametrize("second", [bot_check(), yt_dlp.cookies.CookieLoadError("failed to load cookies")])
+def test_the_first_refusal_is_reported_when_the_login_fails_too(refusing, tmp_path, second):
+    first = bot_check()
+    refusing(first, second)
 
     with pytest.raises(yt_dlp.utils.DownloadError) as caught:
         av_utils.download("https://x/y", tmp_path)
 
-    assert caught.value is first and len(RefusingYDL.formats) == 2
+    assert caught.value is first and len(RefusingYDL.browsers) == 2
 
 
 @pytest.mark.parametrize("error", [refusal("VISIONOS", 404), refusal(""), yt_dlp.utils.DownloadError("private video")])
